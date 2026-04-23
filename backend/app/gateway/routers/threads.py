@@ -17,10 +17,10 @@ import time
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app.gateway.deps import get_checkpointer, get_store
+from app.gateway.deps import User, get_checkpointer, get_current_user, get_store
 from deerflow.config.paths import Paths, get_paths
 from deerflow.runtime import serialize_channel_values
 
@@ -215,12 +215,21 @@ def _derive_thread_status(checkpoint_tuple) -> str:
 
 
 @router.delete("/{thread_id}", response_model=ThreadDeleteResponse)
-async def delete_thread_data(thread_id: str, request: Request) -> ThreadDeleteResponse:
+async def delete_thread_data(thread_id: str, request: Request, current_user: User = Depends(get_current_user)) -> ThreadDeleteResponse:
     """Delete local persisted filesystem data for a thread.
 
     Cleans DeerFlow-managed thread directories, removes checkpoint data,
     and removes the thread record from the Store.
     """
+    store = get_store(request)
+    if store is not None:
+        record = await _store_get(store, thread_id)
+        if record:
+            thread_user_id = record.get("metadata", {}).get("user_id")
+            if current_user.role != "admin" and thread_user_id != current_user.id:
+                if not (current_user.role == "guest" and thread_user_id == "guest"):
+                    raise HTTPException(status_code=403, detail="Not authorized to delete this thread")
+
     # Clean local filesystem
     response = _delete_thread_data(thread_id)
 
@@ -245,7 +254,7 @@ async def delete_thread_data(thread_id: str, request: Request) -> ThreadDeleteRe
 
 
 @router.post("", response_model=ThreadResponse)
-async def create_thread(body: ThreadCreateRequest, request: Request) -> ThreadResponse:
+async def create_thread(body: ThreadCreateRequest, request: Request, current_user: User = Depends(get_current_user)) -> ThreadResponse:
     """Create a new thread.
 
     The thread record is written to the Store (for fast listing) and an
@@ -256,6 +265,9 @@ async def create_thread(body: ThreadCreateRequest, request: Request) -> ThreadRe
     checkpointer = get_checkpointer(request)
     thread_id = body.thread_id or str(uuid.uuid4())
     now = time.time()
+    
+    # Inject user_id into metadata based on the current user role
+    body.metadata["user_id"] = "guest" if current_user.role == "guest" else current_user.id
 
     # Idempotency: return existing record from Store when already present
     if store is not None:
@@ -315,7 +327,7 @@ async def create_thread(body: ThreadCreateRequest, request: Request) -> ThreadRe
 
 
 @router.post("/search", response_model=list[ThreadResponse])
-async def search_threads(body: ThreadSearchRequest, request: Request) -> list[ThreadResponse]:
+async def search_threads(body: ThreadSearchRequest, request: Request, current_user: User = Depends(get_current_user)) -> list[ThreadResponse]:
     """Search and list threads.
 
     Two-phase approach:
@@ -331,6 +343,13 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
     search skips Phase 2 for that thread — the Store converges to a full
     index over time without a one-shot migration job.
     """
+    # Enforce data isolation based on role
+    if current_user.role == "guest":
+        return []  # Guests cannot search history
+    elif current_user.role == "user":
+        # Force user_id filter to current user's ID
+        body.metadata["user_id"] = current_user.id
+        
     store = get_store(request)
     checkpointer = get_checkpointer(request)
 
@@ -420,7 +439,7 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
 
 
 @router.patch("/{thread_id}", response_model=ThreadResponse)
-async def patch_thread(thread_id: str, body: ThreadPatchRequest, request: Request) -> ThreadResponse:
+async def patch_thread(thread_id: str, body: ThreadPatchRequest, request: Request, current_user: User = Depends(get_current_user)) -> ThreadResponse:
     """Merge metadata into a thread record."""
     store = get_store(request)
     if store is None:
@@ -429,6 +448,11 @@ async def patch_thread(thread_id: str, body: ThreadPatchRequest, request: Reques
     record = await _store_get(store, thread_id)
     if record is None:
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
+
+    thread_user_id = record.get("metadata", {}).get("user_id")
+    if current_user.role != "admin" and thread_user_id != current_user.id:
+        if not (current_user.role == "guest" and thread_user_id == "guest"):
+            raise HTTPException(status_code=403, detail="Not authorized to modify this thread")
 
     now = time.time()
     updated = dict(record)
@@ -451,7 +475,7 @@ async def patch_thread(thread_id: str, body: ThreadPatchRequest, request: Reques
 
 
 @router.get("/{thread_id}", response_model=ThreadResponse)
-async def get_thread(thread_id: str, request: Request) -> ThreadResponse:
+async def get_thread(thread_id: str, request: Request, current_user: User = Depends(get_current_user)) -> ThreadResponse:
     """Get thread info.
 
     Reads metadata from the Store and derives the accurate execution
@@ -491,6 +515,12 @@ async def get_thread(thread_id: str, request: Request) -> ThreadResponse:
     if record is None:
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
 
+    # Enforce permission check
+    thread_user_id = record.get("metadata", {}).get("user_id")
+    if current_user.role != "admin" and thread_user_id != current_user.id:
+        if not (current_user.role == "guest" and thread_user_id == "guest"):
+            raise HTTPException(status_code=403, detail="Not authorized to access this thread")
+
     status = _derive_thread_status(checkpoint_tuple) if checkpoint_tuple is not None else record.get("status", "idle")
     checkpoint = getattr(checkpoint_tuple, "checkpoint", {}) or {} if checkpoint_tuple is not None else {}
     channel_values = checkpoint.get("channel_values", {})
@@ -506,7 +536,7 @@ async def get_thread(thread_id: str, request: Request) -> ThreadResponse:
 
 
 @router.get("/{thread_id}/state", response_model=ThreadStateResponse)
-async def get_thread_state(thread_id: str, request: Request) -> ThreadStateResponse:
+async def get_thread_state(thread_id: str, request: Request, current_user: User = Depends(get_current_user)) -> ThreadStateResponse:
     """Get the latest state snapshot for a thread.
 
     Channel values are serialized to ensure LangChain message objects
@@ -526,6 +556,13 @@ async def get_thread_state(thread_id: str, request: Request) -> ThreadStateRespo
 
     checkpoint = getattr(checkpoint_tuple, "checkpoint", {}) or {}
     metadata = getattr(checkpoint_tuple, "metadata", {}) or {}
+    
+    # Enforce permission check
+    thread_user_id = metadata.get("user_id")
+    if current_user.role != "admin" and thread_user_id != current_user.id:
+        if not (current_user.role == "guest" and thread_user_id == "guest"):
+            raise HTTPException(status_code=403, detail="Not authorized to access this thread state")
+            
     checkpoint_id = None
     ckpt_config = getattr(checkpoint_tuple, "config", {})
     if ckpt_config:
@@ -555,7 +592,7 @@ async def get_thread_state(thread_id: str, request: Request) -> ThreadStateRespo
 
 
 @router.post("/{thread_id}/state", response_model=ThreadStateResponse)
-async def update_thread_state(thread_id: str, body: ThreadStateUpdateRequest, request: Request) -> ThreadStateResponse:
+async def update_thread_state(thread_id: str, body: ThreadStateUpdateRequest, request: Request, current_user: User = Depends(get_current_user)) -> ThreadStateResponse:
     """Update thread state (e.g. for human-in-the-loop resume or title rename).
 
     Writes a new checkpoint that merges *body.values* into the latest
@@ -589,6 +626,13 @@ async def update_thread_state(thread_id: str, body: ThreadStateUpdateRequest, re
     # Work on mutable copies so we don't accidentally mutate cached objects.
     checkpoint: dict[str, Any] = dict(getattr(checkpoint_tuple, "checkpoint", {}) or {})
     metadata: dict[str, Any] = dict(getattr(checkpoint_tuple, "metadata", {}) or {})
+    
+    # Enforce permission check
+    thread_user_id = metadata.get("user_id")
+    if current_user.role != "admin" and thread_user_id != current_user.id:
+        if not (current_user.role == "guest" and thread_user_id == "guest"):
+            raise HTTPException(status_code=403, detail="Not authorized to modify this thread state")
+            
     channel_values: dict[str, Any] = dict(checkpoint.get("channel_values", {}))
 
     if body.values:
@@ -638,9 +682,19 @@ async def update_thread_state(thread_id: str, body: ThreadStateUpdateRequest, re
 
 
 @router.post("/{thread_id}/history", response_model=list[HistoryEntry])
-async def get_thread_history(thread_id: str, body: ThreadHistoryRequest, request: Request) -> list[HistoryEntry]:
+async def get_thread_history(thread_id: str, body: ThreadHistoryRequest, request: Request, current_user: User = Depends(get_current_user)) -> list[HistoryEntry]:
     """Get checkpoint history for a thread."""
     checkpointer = get_checkpointer(request)
+    
+    # Optional fast permission check if store is available
+    store = get_store(request)
+    if store is not None:
+        record = await _store_get(store, thread_id)
+        if record:
+            thread_user_id = record.get("metadata", {}).get("user_id")
+            if current_user.role != "admin" and thread_user_id != current_user.id:
+                if not (current_user.role == "guest" and thread_user_id == "guest"):
+                    raise HTTPException(status_code=403, detail="Not authorized to access this thread")
 
     config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
     if body.before:
@@ -652,6 +706,13 @@ async def get_thread_history(thread_id: str, body: ThreadHistoryRequest, request
             ckpt_config = getattr(checkpoint_tuple, "config", {})
             parent_config = getattr(checkpoint_tuple, "parent_config", None)
             metadata = getattr(checkpoint_tuple, "metadata", {}) or {}
+            
+            # Enforce permission check if store was not available
+            if not entries:
+                thread_user_id = metadata.get("user_id")
+                if current_user.role != "admin" and thread_user_id != current_user.id:
+                    if not (current_user.role == "guest" and thread_user_id == "guest"):
+                        raise HTTPException(status_code=403, detail="Not authorized to access this thread")
             checkpoint = getattr(checkpoint_tuple, "checkpoint", {}) or {}
 
             checkpoint_id = ckpt_config.get("configurable", {}).get("checkpoint_id", "")

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 
 from fastapi import FastAPI, HTTPException, Request
 
@@ -68,3 +69,33 @@ def get_checkpointer(request: Request):
 def get_store(request: Request):
     """Return the global store (may be ``None`` if not configured)."""
     return getattr(request.app.state, "store", None)
+
+
+@dataclass
+class User:
+    """Represents the current authenticated user."""
+    id: str
+    role: str
+
+
+async def get_current_user(request: Request) -> User:
+    """Get the current user from the Authorization header.
+    
+    Returns a guest user if no token is provided.
+    Currently uses simple token matching for Phase 1 testing.
+    """
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or not auth_header.startswith("Bearer "):
+        return User(id="guest", role="guest")
+    
+    token = auth_header[len("Bearer "):]
+    
+    # Simple mock token resolution for Phase 1
+    if token == "admin-token":
+        return User(id="admin", role="admin")
+    elif token.startswith("user-token-"):
+        user_id = token[len("user-token-"):]
+        return User(id=user_id, role="user")
+        
+    # TODO: Implement real JWT verification or better-auth session check
+    return User(id="guest", role="guest")
